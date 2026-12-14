@@ -76,11 +76,6 @@ WAF / CDN logs instead.
 - Tested with 20 offline tests on synthetic logs, Python 3 on Linux. The GitHub Actions workflow runs the tests on
   Windows, Linux and macOS with Python 3.9 and 3.12.
 
-## Tests
-
-```bash
-python -m unittest discover -s tests -v
-```
 
 ## Sources
 
