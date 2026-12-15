@@ -1,14 +1,23 @@
 # Test report: AI-Agent-WebLog-Hunt 1.0.0
 
-Run 15 December 2026 on Linux by Vairav. Synthetic logs only. This report does not cover Windows or macOS.
+Run 15 December 2026 on Linux by Vairav. Synthetic logs only. This report does not cover Windows or macOS. The window (hunt_gui.py) was also opened and driven once under a virtual display on Linux (Python 3.12 with tkinter); its logic is covered by tests/test_gui_logic.py.
 
 ```
 6e53ca882c9c6034f19d0a7515b77dc8f9d840ba53d95fd3096c4c091b7fabca  ai_agent_weblog_hunt.py
+64855630df80b9d95353573f5055fdf3ab756ee6c578ffaec6b4e106c7ea5592  hunt_gui.py
+edfb9356a646c1cb91eb1ae83075b86300a0cac93543d1d963c877bb3eec77d0  Run-Hunt-GUI.bat
 cdb3956ef6e471b3959ba641d3afa407569eefaa4f2e5b34e1908be82d7bee80  tests/test_hunt.py
+f592999dfb8a57ca3f49aaec1f8ff0ecbe3e00c1be13e65a2baabe57abf6484b  tests/test_gui_logic.py
 ```
 
 ## Python 3.9.25
 ```
+test_bad_date_rejected (test_gui_logic.TestGuiLogic) ... ok
+test_missing_path_rejected (test_gui_logic.TestGuiLogic) ... ok
+test_options_become_flags (test_gui_logic.TestGuiLogic) ... ok
+test_requires_a_path (test_gui_logic.TestGuiLogic) ... ok
+test_run_matches_cli_result_and_shows_completeness (test_gui_logic.TestGuiLogic) ... ok
+test_unreadable_input_reports_incomplete_not_clean (test_gui_logic.TestGuiLogic) ... ok
 test_no_false_positive_on_normal_queries (test_hunt.TestClassify) ... ok
 test_payloads (test_hunt.TestClassify) ... ok
 test_artex_word_boundary (test_hunt.TestCoverageAndRobustness) ... ok
@@ -46,12 +55,18 @@ test_iis_w3c (test_hunt.TestParsing) ... ok
 test_json_lines_and_waf_action (test_hunt.TestParsing) ... ok
 test_timestamp_offsets (test_hunt.TestParsing) ... ok
 ----------------------------------------------------------------------
-Ran 36 tests in 3.466s
+Ran 42 tests in 3.282s
 OK
 ```
 
 ## Python 3.11.18
 ```
+test_bad_date_rejected (test_gui_logic.TestGuiLogic.test_bad_date_rejected) ... ok
+test_missing_path_rejected (test_gui_logic.TestGuiLogic.test_missing_path_rejected) ... ok
+test_options_become_flags (test_gui_logic.TestGuiLogic.test_options_become_flags) ... ok
+test_requires_a_path (test_gui_logic.TestGuiLogic.test_requires_a_path) ... ok
+test_run_matches_cli_result_and_shows_completeness (test_gui_logic.TestGuiLogic.test_run_matches_cli_result_and_shows_completeness) ... ok
+test_unreadable_input_reports_incomplete_not_clean (test_gui_logic.TestGuiLogic.test_unreadable_input_reports_incomplete_not_clean) ... ok
 test_no_false_positive_on_normal_queries (test_hunt.TestClassify.test_no_false_positive_on_normal_queries) ... ok
 test_payloads (test_hunt.TestClassify.test_payloads) ... ok
 test_artex_word_boundary (test_hunt.TestCoverageAndRobustness.test_artex_word_boundary) ... ok
@@ -89,12 +104,18 @@ test_iis_w3c (test_hunt.TestParsing.test_iis_w3c) ... ok
 test_json_lines_and_waf_action (test_hunt.TestParsing.test_json_lines_and_waf_action) ... ok
 test_timestamp_offsets (test_hunt.TestParsing.test_timestamp_offsets) ... ok
 ----------------------------------------------------------------------
-Ran 36 tests in 2.995s
+Ran 42 tests in 2.908s
 OK
 ```
 
 ## Python 3.12.3
 ```
+test_bad_date_rejected (test_gui_logic.TestGuiLogic.test_bad_date_rejected) ... ok
+test_missing_path_rejected (test_gui_logic.TestGuiLogic.test_missing_path_rejected) ... ok
+test_options_become_flags (test_gui_logic.TestGuiLogic.test_options_become_flags) ... ok
+test_requires_a_path (test_gui_logic.TestGuiLogic.test_requires_a_path) ... ok
+test_run_matches_cli_result_and_shows_completeness (test_gui_logic.TestGuiLogic.test_run_matches_cli_result_and_shows_completeness) ... ok
+test_unreadable_input_reports_incomplete_not_clean (test_gui_logic.TestGuiLogic.test_unreadable_input_reports_incomplete_not_clean) ... ok
 test_no_false_positive_on_normal_queries (test_hunt.TestClassify.test_no_false_positive_on_normal_queries) ... ok
 test_payloads (test_hunt.TestClassify.test_payloads) ... ok
 test_artex_word_boundary (test_hunt.TestCoverageAndRobustness.test_artex_word_boundary) ... ok
@@ -132,12 +153,18 @@ test_iis_w3c (test_hunt.TestParsing.test_iis_w3c) ... ok
 test_json_lines_and_waf_action (test_hunt.TestParsing.test_json_lines_and_waf_action) ... ok
 test_timestamp_offsets (test_hunt.TestParsing.test_timestamp_offsets) ... ok
 ----------------------------------------------------------------------
-Ran 36 tests in 2.926s
+Ran 42 tests in 2.841s
 OK
 ```
 
 ## Python 3.13.18
 ```
+test_bad_date_rejected (test_gui_logic.TestGuiLogic.test_bad_date_rejected) ... ok
+test_missing_path_rejected (test_gui_logic.TestGuiLogic.test_missing_path_rejected) ... ok
+test_options_become_flags (test_gui_logic.TestGuiLogic.test_options_become_flags) ... ok
+test_requires_a_path (test_gui_logic.TestGuiLogic.test_requires_a_path) ... ok
+test_run_matches_cli_result_and_shows_completeness (test_gui_logic.TestGuiLogic.test_run_matches_cli_result_and_shows_completeness) ... ok
+test_unreadable_input_reports_incomplete_not_clean (test_gui_logic.TestGuiLogic.test_unreadable_input_reports_incomplete_not_clean) ... ok
 test_no_false_positive_on_normal_queries (test_hunt.TestClassify.test_no_false_positive_on_normal_queries) ... ok
 test_payloads (test_hunt.TestClassify.test_payloads) ... ok
 test_artex_word_boundary (test_hunt.TestCoverageAndRobustness.test_artex_word_boundary) ... ok
@@ -175,6 +202,6 @@ test_iis_w3c (test_hunt.TestParsing.test_iis_w3c) ... ok
 test_json_lines_and_waf_action (test_hunt.TestParsing.test_json_lines_and_waf_action) ... ok
 test_timestamp_offsets (test_hunt.TestParsing.test_timestamp_offsets) ... ok
 ----------------------------------------------------------------------
-Ran 36 tests in 2.686s
+Ran 42 tests in 2.625s
 OK
 ```

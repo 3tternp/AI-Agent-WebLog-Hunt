@@ -1,4 +1,4 @@
-# AI-Agent-WebLog-Hunt
+# 🛡️ AI-Agent-WebLog-Hunt
 
 Hunt for **automated and agentic-tool attack patterns** in web server and WAF logs. Version 1.0.0.
 Companion tool to the Vairav security advisory **VTS-SA-2026-1214-AIAGENTIC**, *AI-Driven and Agentic Cyber Attacks:
@@ -9,7 +9,7 @@ machine speed, and their default settings are often noisy (Google Threat Intelli
 velocity"). This script looks for that noise. It cannot see quiet, distributed or valid-session abuse, and it cannot tell
 whether an AI model directed the traffic.
 
-## What a result means
+## 🔎 What a result means
 
 This tool identifies configured patterns in supported log formats. **A result with no findings means only that no rules
 matched the records successfully processed.** Review skipped files, parsing failures, timestamp coverage, field
@@ -17,7 +17,7 @@ availability and log gaps (the `coverage` section) before interpreting the outpu
 and do not independently establish AI involvement, a successful WAF bypass or a compromise. HTTP 403 / 406 / 429 can come
 from the application rather than the WAF, and a 2xx can still be an error or challenge page.
 
-## What it checks
+## 🧭 What it checks
 
 | Check | Level | Basis |
 |---|---|---|
@@ -34,9 +34,9 @@ from the application rather than the WAF, and a 2xx can still be an error or cha
 
 Thresholds are starting points, not universal limits: calibrate per application. Generic client libraries (python-requests, Go-http-client, curl) are listed for context but never flagged on their own.
 
-## Requirements and behaviour
+## ⚙️ Requirements and behaviour
 
-Python 3.9 or later, standard library only. Tested by Vairav on Linux with Python 3.9, 3.11, 3.12 and 3.13 (36 tests); see `TEST-REPORT.md`.
+Python 3.9 or later, standard library only. Tested by Vairav on Linux with Python 3.9, 3.11, 3.12 and 3.13 (42 tests); see `TEST-REPORT.md`.
 The GitHub Actions workflow also runs the tests on Windows and macOS; check the Actions tab for a passing run of the
 release you use, because a workflow file alone is not evidence that the tests passed.
 
@@ -48,7 +48,7 @@ release you use, because a workflow file alone is not evidence that the tests pa
 - Prefer running on an approved investigation workstation against **copies** of the logs. Verify the release checksum
   (`SHA256SUMS`) before running it on sensitive systems.
 
-## Usage
+## ▶️ Usage
 
 ```bash
 # A folder of IIS logs on a Windows server
@@ -77,7 +77,21 @@ proxies listed with `--trusted-proxy`, and then takes the right-most address tha
 without that option, many users collapse into a few CDN addresses: pass `--trusted-proxy` or run the script on the
 WAF / CDN logs instead. Shared NAT can also merge unrelated users into one "client".
 
-## Exit codes
+## 🖥️ Desktop window (GUI)
+
+Prefer clicking to typing? Run `python3 hunt_gui.py` (Windows: double-click `Run-Hunt-GUI.bat`). Needs Python 3.9+ with
+tkinter, which the standard Windows and macOS installers include (Debian / Ubuntu: `sudo apt install python3-tk`).
+
+1. 📂 **Add log files or a folder** (IIS, NGINX, Apache, WAF exports, `.gz`).
+2. 🗓️ Optionally set a **start date**, your own **scanners to exclude** and your **trusted proxies**.
+3. ▶️ Press **Run analysis**.
+4. 🟢🟡 Read the **completeness banner first** (green = COMPLETE, amber = INCOMPLETE), then the verdict, coverage and the
+   findings table. Click a row to see the reasons and sample requests. 💾 *Save report as JSON* keeps the result.
+
+The window runs the same script as the command line and shows its results; it adds no analysis of its own, only reads
+logs, and writes files only if you choose a report folder. Findings are leads, not proof.
+
+## 🚦 Exit codes
 
 | Code | Meaning |
 |---|---|
@@ -95,7 +109,7 @@ incomplete input. Findings (2 / 3) take precedence over 5. The `coverage` block 
 discovered / read / skipped / with errors, records total / parsed / rejected, formats, the UTC time range covered, records
 without timestamps or user agents, and every coverage problem.
 
-## Notes and limits
+## ⚠️ Notes and limits
 
 - User agents and infrastructure change often; Microsoft notes ARTEX also uses ordinary user agents. A result with no findings
   does not show that no malicious or AI-driven activity took place. Web logs do not show what happens on the host after a break-in: for
@@ -107,7 +121,7 @@ without timestamps or user agents, and every coverage problem.
 - Never block automatically on a generic match (python-requests, Go-http-client, the word "authorized", a default port or
   a shared service domain).
 
-## Tests
+## ✅ Tests
 
 ```bash
 python -m unittest discover -s tests -v
@@ -118,19 +132,19 @@ skipped files; incomplete-analysis states; IPv6; mixed time zones and out-of-ord
 X-Forwarded-For handling with and without trusted proxies; benign automation (a once-a-minute health check);
 CSV formula neutralisation; secret redaction; and a 100,000-line file.
 
-## Release
+## 📦 Release
 
 Use a tagged release (`v1.0.0`), not the moving default branch, and compare the script's SHA-256 with `SHA256SUMS`.
 `TEST-REPORT.md` records the tested script hash and the test output per Python version. Release evidence (commit hash,
 tag, Actions run URL) is listed in `RELEASE.md`.
 
-## Sources
+## 📚 Sources
 
 Google Threat Intelligence Group (16 Nov 2026), FBI PSA I-120526-PSA (5 Dec 2026), Microsoft Threat Intelligence (ARTEX,
 25 Nov 2026), ReversingLabs (ARTEX detection strategies), eSentire (NemesIIS / ARTEX panel), Trellix (9 Dec 2026),
 F5 Labs (23 Nov 2026), Cloudflare (adaptive AI WAF testing, 29 Sep 2026), Akamai (30 Oct 2026). Full references are in
 the advisory.
 
-## Licence
+## 📄 Licence
 
 MIT. Provided as is, without warranty. Vairav Cyber Threat Intelligence Team.
