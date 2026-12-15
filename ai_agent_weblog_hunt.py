@@ -1,21 +1,37 @@
 #!/usr/bin/env python3
-"""AI-Agent-WebLog-Hunt: read-only hunt for AI-agent (agentic) attack traffic in web server and WAF logs.
+"""AI-Agent-WebLog-Hunt: hunt for automated and agentic-tool attack patterns in web server and WAF logs.
 
 Companion to Vairav advisory VTS-SA-2026-1214-AIAGENTIC ("AI-driven and agentic cyber attacks").
 
-Reads IIS W3C logs, NGINX / Apache combined logs and JSON-lines WAF / CDN exports (plain or .gz) and looks for:
-  * known agentic-tool user agents and infrastructure (ARTEX and forks, FBI-listed spoofing words)
-  * scanner tools that agents drive (sqlmap, nuclei, katana, hydra, ffuf, nmap)
-  * machine-pace bursts and wide path sweeps per client
-  * block-then-bypass: many WAF blocks (403/406/429) then a successful attack-like request
-  * attack payload classes (SQLi, XSS, traversal, command injection, SSRF to cloud metadata, Log4j)
-  * probes for secrets and consoles (.env, .git, web.config, backups, API docs, actuator)
-  * numbered short-lived web shells (sh1.aspx, sh2.aspx ...)
+What it does
+  Reads IIS W3C logs, NGINX / Apache combined logs and JSON-lines WAF / CDN exports (plain or .gz) and reports
+  records that match configured patterns: published agentic-tool identifiers, scanner tools, request bursts and
+  path sweeps, probing followed by an allowed attack-like request, attack payload classes, probes for secrets and
+  consoles, and numbered script names.
 
-The script only reads the files you give it. It changes nothing, makes no network connections and needs
-only the Python 3.8+ standard library.
+What a result means
+  Findings are leads for an analyst. They do not by themselves establish that AI was involved, that a WAF was
+  bypassed or that a system was compromised. "No findings" means only that no configured pattern matched the
+  records that were successfully parsed; check the coverage section before relying on it.
 
-Exit codes: 0 nothing found, 2 suspicious, 3 known agentic indicators or block-then-bypass, 4 no lines parsed.
+Behaviour
+  Never modifies the logs it reads and makes no network connections. Writes files only when --out-dir is given
+  (report.json and findings.csv in that folder). Standard library only.
+
+Two separate results
+  Severity (exit code, "verdict") and completeness ("completeness", "complete") are independent. Exit 2 or 3 can
+  accompany skipped, unreadable or partly unparsed input. Always read the completeness status, skipped files, parse
+  errors and time coverage before drawing any conclusion, whatever the exit code.
+
+Exit codes
+  0  analysis complete, no configured pattern matched the parsed records
+  2  review-level findings
+  3  high-priority findings (published agentic-tool identifiers or infrastructure, or probing followed by an
+     allowed attack-like request): review promptly
+  4  nothing analysed: no record could be parsed
+  5  incomplete analysis and no findings: read errors, skipped files or many unparsed lines (see coverage)
+  Findings (2 / 3) take precedence over 5. When input was incomplete the report still says so: "completeness" is
+  "INCOMPLETE", "complete" is false, the readable report prints an INCOMPLETE banner, and the verdict is suffixed.
 """
 import argparse
 import csv
@@ -27,23 +43,25 @@ import json
 import os
 import re
 import sys
+import zlib
 from collections import defaultdict
 from urllib.parse import unquote_plus
 
 VERSION = '1.0.0'
 ADVISORY = 'VTS-SA-2026-1214-AIAGENTIC'
+HIGH, REVIEW = 'high', 'review'
 
 # --- indicators (sources in README) -----------------------------------------------------------------------
-KNOWN_AGENT_UA = [  # critical: published agentic-tool user agents
-    (re.compile(r'artex', re.I), 'ARTEX user agent (Microsoft, FBI, ReversingLabs)'),
+KNOWN_AGENT_UA = [  # high: published agentic-tool user agents (spoofable; an authorised test can produce them too)
+    (re.compile(r'(^|[^a-z])artex([^a-z]|$)', re.I), 'ARTEX-style user agent (Microsoft, FBI, ReversingLabs)'),
     (re.compile(r'^norma/', re.I), 'ARTEX norma/ web-fetch user agent (Microsoft)'),
     (re.compile(r'spa-api-recon', re.I), 'AntiFox (ARTEX derivative) user agent (ReversingLabs)'),
 ]
-SPOOF_UA = [  # suspicious: FBI says agentic tools spoof UAs with these words
-    (re.compile(r'security[-_ ]?scan', re.I), 'user agent claims "security-scan" (FBI spoofing pattern)'),
-    (re.compile(r'\bauthori[sz]ed\b', re.I), 'user agent claims "authorized" (FBI spoofing pattern)'),
+SPOOF_UA = [  # review only: FBI says agentic tools may spoof UAs with these words; legitimate products use them too
+    (re.compile(r'security[-_ ]?scan', re.I), 'user agent contains "security-scan" (FBI-reported spoofing word)'),
+    (re.compile(r'\bauthori[sz]ed\b', re.I), 'user agent contains "authorized" (FBI-reported spoofing word)'),
 ]
-SCANNER_UA = [  # suspicious: tools agents drive (Trellix); legitimate scanners use them too
+SCANNER_UA = [  # review only: tools agents drive (Trellix); legitimate scanners use them too
     (re.compile(r'sqlmap', re.I), 'sqlmap'),
     (re.compile(r'nuclei', re.I), 'Nuclei'),
     (re.compile(r'katana', re.I), 'Katana'),
@@ -52,9 +70,11 @@ SCANNER_UA = [  # suspicious: tools agents drive (Trellix); legitimate scanners 
     (re.compile(r'nmap', re.I), 'Nmap'),
 ]
 GENERIC_CLIENT_UA = re.compile(r'^(python-requests|go-http-client|curl|wget|python-urllib|aiohttp|httpx|okhttp|java/)', re.I)
-KNOWN_IPS = {
-    '179.43.140.215': 'ARTEX panel, TLS CN=artex-panel (eSentire)',
-    '179.43.175.22': 'FleetAgent C2 deployed by the ARTEX panel (eSentire)',
+KNOWN_IPS = {  # published infrastructure; cloud and VPS addresses are reassigned, so validate before acting
+    '179.43.140.215': 'ARTEX panel, TLS CN=artex-panel (eSentire, Dec 2026)',
+    '179.43.175.22': 'FleetAgent C2 deployed by the ARTEX panel (eSentire, Dec 2026)',
+    '38.244.50.120': 'listed in FBI FLASH-20261113-001 (ARTEX activity, Nov 2026)',
+    '85.11.167.52': 'listed in FBI FLASH-20261113-001 (ARTEX activity, Nov 2026)',
 }
 
 PAYLOADS = {
@@ -84,10 +104,11 @@ BLOCK_STATUS = {403, 406, 429}
 # --- parsing ----------------------------------------------------------------------------------------------
 COMBINED = re.compile(
     r'^(?P<ip>\S+) \S+ \S+ \[(?P<ts>[^\]]+)\] "(?P<method>[A-Z]+|-) ?(?P<target>[^" ]*)?[^"]*" (?P<status>\d{3}|-) \S+'
-    r'(?: "(?P<ref>[^"]*)" "(?P<ua>[^"]*)")?')
+    r'(?: "(?P<ref>[^"]*)" "(?P<ua>[^"]*)")?(?: "(?P<xff>[^"]*)")?')
 JSON_KEYS = {
     'ip': ('client_ip', 'clientIp', 'clientIP', 'clientIp_s', 'ClientIP', 'src_ip', 'source_ip', 'remote_addr', 'remoteAddr',
            'ip', 'c-ip', 'httpRequest.clientIp', 'httpRequest.remoteIp', 'client.ip', 'source.ip'),
+    'xff': ('x_forwarded_for', 'http_x_forwarded_for', 'X-Forwarded-For', 'xff', 'httpRequest.xForwardedFor'),
     'ts': ('@timestamp', 'timestamp', 'time', 'TimeGenerated', 'datetime', 'date', 'EdgeStartTimestamp', 'ts'),
     'method': ('method', 'request_method', 'httpMethod', 'ClientRequestMethod', 'httpRequest.httpMethod', 'http.request.method'),
     'uri': ('uri', 'url', 'request_uri', 'requestUri', 'requestUri_s', 'path', 'ClientRequestURI', 'httpRequest.uri',
@@ -98,6 +119,7 @@ JSON_KEYS = {
     'ua': ('user_agent', 'userAgent', 'http_user_agent', 'ClientRequestUserAgent', 'ua', 'user_agent.original', 'UserAgent'),
     'action': ('action', 'action_s', 'WAFAction', 'SecurityAction', 'terminatingRuleType', 'disposition', 'outcome'),
 }
+CSV_DANGEROUS = ('=', '+', '-', '@', '\t', '\r')
 
 
 class Event(object):
@@ -108,6 +130,18 @@ class Event(object):
         self.status, self.ua, self.blocked, self.src = status, ua, blocked, src
 
 
+class FileStats(object):
+    def __init__(self, path):
+        self.path = path
+        self.records = 0      # non-empty, non-comment lines
+        self.parsed = 0
+        self.rejected = 0
+        self.formats = set()
+        self.no_ts = 0
+        self.no_ua = 0
+        self.error = None
+
+
 def _int(v):
     try:
         return int(str(v).strip())
@@ -116,6 +150,7 @@ def _int(v):
 
 
 def parse_ts(s):
+    """Return a naive UTC datetime (seconds precision) or None."""
     if s is None:
         return None
     if isinstance(s, (int, float)):
@@ -131,15 +166,12 @@ def parse_ts(s):
         except (OverflowError, ValueError, OSError):
             return None
     s = str(s).strip()
-    for fmt in ('%d/%b/%Y:%H:%M:%S %z', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f'):
-        try:
-            t = dt.datetime.strptime(s if '%z' in fmt else s[:26].rstrip('Z'), fmt)
-            if t.tzinfo is not None:
-                t = t.astimezone(dt.timezone.utc).replace(tzinfo=None)
-            return t.replace(microsecond=0)
-        except ValueError:
-            pass
-    m = re.match(r'(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?', s)
+    try:
+        t = dt.datetime.strptime(s, '%d/%b/%Y:%H:%M:%S %z')
+        return t.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    except ValueError:
+        pass
+    m = re.match(r'(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?$', s)
     if m:
         t = dt.datetime.strptime(m.group(1) + ' ' + m.group(2), '%Y-%m-%d %H:%M:%S')
         tz = m.group(4)
@@ -179,6 +211,36 @@ def split_target(target):
     return target, ''
 
 
+def valid_ip(s):
+    try:
+        return str(ipaddress.ip_address(str(s).strip().strip('[]')))
+    except ValueError:
+        return None
+
+
+def in_ranges(ip, nets):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in nets)
+
+
+def resolve_client(peer, xff, trusted):
+    """Client IP: the peer address, unless the peer is a configured trusted proxy and an X-Forwarded-For value
+    exists; then the right-most XFF address that is not itself a trusted proxy. Never trusts XFF otherwise."""
+    peer_ip = valid_ip(peer) or str(peer)
+    if not trusted or not xff or xff == '-' or not in_ranges(peer_ip, trusted):
+        return peer_ip
+    for hop in reversed([h.strip() for h in str(xff).split(',') if h.strip()]):
+        ip = valid_ip(hop)
+        if ip is None:
+            break
+        if not in_ranges(ip, trusted):
+            return ip
+    return peer_ip
+
+
 def open_text(path):
     with open(path, 'rb') as fh:
         head = fh.read(2)
@@ -187,56 +249,68 @@ def open_text(path):
     return open(path, 'r', encoding='utf-8', errors='replace')
 
 
-def parse_file(path):
+def parse_file(path, trusted=None, stats=None):
     """Yield Events from one log file; format detected per line (IIS W3C header, JSON line, combined)."""
+    st = stats or FileStats(path)
     fields = None
     with open_text(path) as fh:
         for line in fh:
             line = line.rstrip('\r\n')
-            if not line:
+            if not line.strip():
                 continue
             if line.startswith('#'):
                 if line.startswith('#Fields:'):
                     fields = line[8:].split()
                 continue
+            st.records += 1
+            ev, fmt = None, None
             if line[0] == '{':
                 try:
-                    obj = json.loads(line)
+                    ev = _from_json(json.loads(line), path, trusted)
                 except ValueError:
-                    continue
-                ev = _from_json(obj, path)
-                if ev:
-                    yield ev
+                    ev = None
+                fmt = 'json'
+            else:
+                if fields:
+                    ev = _from_w3c(line.split(' '), fields, path, trusted)
+                    fmt = 'iis-w3c'
+                if ev is None:
+                    m = COMBINED.match(line)
+                    if m:
+                        p, q = split_target(m.group('target'))
+                        code = _int(m.group('status'))
+                        ev = Event(parse_ts(m.group('ts')), resolve_client(m.group('ip'), m.group('xff'), trusted),
+                                   m.group('method'), p, q, code, m.group('ua') or '', code in BLOCK_STATUS, path)
+                        fmt = 'combined'
+            if ev is None:
+                st.rejected += 1
                 continue
-            if fields:
-                ev = _from_w3c(line.split(' '), fields, path)
-                if ev:
-                    yield ev
-                    continue
-            m = COMBINED.match(line)
-            if m:
-                p, q = split_target(m.group('target'))
-                st = _int(m.group('status'))
-                yield Event(parse_ts(m.group('ts')), m.group('ip'), m.group('method'), p, q, st,
-                            m.group('ua') or '', st in BLOCK_STATUS, path)
+            st.parsed += 1
+            st.formats.add(fmt)
+            if ev.ts is None:
+                st.no_ts += 1
+            if not ev.ua:
+                st.no_ua += 1
+            yield ev
 
 
-def _from_w3c(parts, fields, path):
+def _from_w3c(parts, fields, path, trusted):
     if len(parts) != len(fields):
         return None
     r = dict(zip(fields, parts))
-    ip = r.get('c-ip') or r.get('X-Forwarded-For')
-    if not ip:
+    peer = r.get('c-ip')
+    if not peer:
         return None
+    xff = r.get('X-Forwarded-For') or r.get('cs(X-Forwarded-For)')
     ts = parse_ts('%s %s' % (r.get('date', ''), r.get('time', ''))) if 'date' in r else None
     q = r.get('cs-uri-query', '-')
     ua = r.get('cs(User-Agent)', '-').replace('+', ' ')
-    st = _int(r.get('sc-status'))
-    return Event(ts, ip, r.get('cs-method', ''), r.get('cs-uri-stem', ''), '' if q == '-' else q, st,
-                 '' if ua == '-' else ua, st in BLOCK_STATUS, path)
+    code = _int(r.get('sc-status'))
+    return Event(ts, resolve_client(peer, xff, trusted), r.get('cs-method', ''), r.get('cs-uri-stem', ''), '' if q == '-' else q,
+                 code, '' if ua == '-' else ua, code in BLOCK_STATUS, path)
 
 
-def _from_json(obj, path):
+def _from_json(obj, path, trusted):
     if not isinstance(obj, dict):
         return None
     ip = _get(obj, JSON_KEYS['ip'])
@@ -252,24 +326,31 @@ def _from_json(obj, path):
     q2 = _get(obj, JSON_KEYS['query'])
     if q2 and not q:
         q = str(q2).lstrip('?')
-    st = _int(_get(obj, JSON_KEYS['status']))
+    code = _int(_get(obj, JSON_KEYS['status']))
     action = str(_get(obj, JSON_KEYS['action']) or '').lower()
-    blocked = st in BLOCK_STATUS or any(w in action for w in ('block', 'deny', 'drop', 'challenge', 'reject'))
-    return Event(parse_ts(_get(obj, JSON_KEYS['ts'])), str(ip).split(',')[0].strip(), str(method or ''), p, q, st,
+    blocked = code in BLOCK_STATUS or any(w in action for w in ('block', 'deny', 'drop', 'challenge', 'reject'))
+    client = resolve_client(str(ip).split(',')[0].strip(), _get(obj, JSON_KEYS['xff']), trusted)
+    return Event(parse_ts(_get(obj, JSON_KEYS['ts'])), client, str(method or ''), p, q, code,
                  str(_get(obj, JSON_KEYS['ua']) or ''), blocked, path)
 
 
-def iter_files(paths):
+LOG_NAME = re.compile(r'(\.(log|txt|json|jsonl|ndjson|gz)$|\.log\.\d+$|^(access|error|u_ex|waf|ssl_access|other_vhosts))', re.I)
+
+
+def iter_files(paths, skipped):
     for p in paths:
         if os.path.isdir(p):
             for root, _dirs, files in os.walk(p):
                 for f in sorted(files):
-                    if re.search(r'\.(log|txt|json|jsonl|ndjson|gz|\d+)$', f, re.I) or f.startswith(('access', 'error', 'u_ex', 'waf')):
-                        yield os.path.join(root, f)
+                    full = os.path.join(root, f)
+                    if LOG_NAME.search(f):
+                        yield full
+                    else:
+                        skipped.append({'file': full, 'reason': 'name does not look like a log file'})
         elif os.path.isfile(p):
             yield p
         else:
-            sys.stderr.write('warning: not found: %s\n' % p)
+            skipped.append({'file': p, 'reason': 'not found'})
 
 
 # --- analysis ---------------------------------------------------------------------------------------------
@@ -278,16 +359,8 @@ def classify(ev):
     return [name for name, rx in PAYLOADS.items() if rx.search(text)]
 
 
-def _ok(st):
-    return st is not None and 200 <= st < 400
-
-
-def in_ranges(ip, nets):
-    try:
-        a = ipaddress.ip_address(ip)
-    except ValueError:
-        return False
-    return any(a in n for n in nets)
+def _ok(code):
+    return code is not None and 200 <= code < 400
 
 
 class Hunter(object):
@@ -295,7 +368,7 @@ class Hunter(object):
         self.burst, self.sweep, self.blockth = burst_per_min, paths_per_10min, block_threshold
         self.since, self.exclude = since, exclude or []
         self.lines = 0
-        self.files = 0
+        self.first = self.last = None
         self.ips = defaultdict(lambda: {
             'reqs': 0, 'blocks': 0, 'first': None, 'last': None, 'uas': defaultdict(int), 'reasons': {},
             'per_min': defaultdict(int), 'paths10': defaultdict(set), 'blocks10': defaultdict(int),
@@ -310,6 +383,8 @@ class Hunter(object):
         s = self.ips[ev.ip]
         s['reqs'] += 1
         if ev.ts:
+            self.first = ev.ts if self.first is None or ev.ts < self.first else self.first
+            self.last = ev.ts if self.last is None or ev.ts > self.last else self.last
             s['first'] = ev.ts if s['first'] is None or ev.ts < s['first'] else s['first']
             s['last'] = ev.ts if s['last'] is None or ev.ts > s['last'] else s['last']
             minute = ev.ts.replace(second=0, microsecond=0)
@@ -325,15 +400,15 @@ class Hunter(object):
         ua = ev.ua or ''
         for rx, why in KNOWN_AGENT_UA:
             if rx.search(ua):
-                self._reason(s, 'critical', 'known_agent_ua', '%s: %s' % (why, ua[:120]), ev)
+                self._reason(s, HIGH, 'known_agent_ua', '%s: %s' % (why, ua[:120]), ev)
         for rx, why in SPOOF_UA:
             if rx.search(ua):
-                self._reason(s, 'suspicious', 'spoof_ua', '%s: %s' % (why, ua[:120]), ev)
+                self._reason(s, REVIEW, 'spoof_word_ua', '%s: %s' % (why, ua[:120]), ev)
         for rx, why in SCANNER_UA:
             if rx.search(ua):
-                self._reason(s, 'suspicious', 'scanner_ua', 'scanner tool user agent (%s)' % why, ev)
+                self._reason(s, REVIEW, 'scanner_ua', 'scanner tool user agent (%s); may be an approved scan' % why, ev)
         if ev.ip in KNOWN_IPS:
-            self._reason(s, 'critical', 'known_ip', KNOWN_IPS[ev.ip], ev)
+            self._reason(s, HIGH, 'known_ip', KNOWN_IPS[ev.ip] + '; validate current ownership before acting', ev)
         kinds = classify(ev)
         for k in kinds:
             s['attacks'][k] += 1
@@ -346,7 +421,7 @@ class Hunter(object):
             s['shells'][(m.group(1).lower(), m.group(3).lower())].add(int(m.group(2)))
 
     def _reason(self, s, level, key, text, ev=None):
-        if key not in s['reasons'] or (level == 'critical' and s['reasons'][key][0] != 'critical'):
+        if key not in s['reasons'] or (level == HIGH and s['reasons'][key][0] != HIGH):
             s['reasons'][key] = (level, text)
             if ev is not None and len(s['samples']) < 5:
                 s['samples'].append(sample(ev))
@@ -354,118 +429,177 @@ class Hunter(object):
     def finish(self):
         out = []
         for ip, s in self.ips.items():
-            # machine pace
             peak = max(s['per_min'].values()) if s['per_min'] else 0
             if peak >= self.burst:
-                self._reason(s, 'suspicious', 'machine_pace', 'machine-pace burst: %d requests in one minute' % peak)
+                self._reason(s, REVIEW, 'burst', 'request burst: %d requests in one minute (automation; not proof of AI or malice)' % peak)
             sweep = max((len(v) for v in s['paths10'].values()), default=0)
             if sweep >= self.sweep:
-                self._reason(s, 'suspicious', 'path_sweep', 'path sweep: %d distinct paths in 10 minutes' % sweep)
-            # payload attempts
+                self._reason(s, REVIEW, 'path_sweep', 'path sweep: %d distinct paths in 10 minutes' % sweep)
             att = sum(s['attacks'].values())
             if att >= 5:
-                self._reason(s, 'suspicious', 'attack_payloads', 'attack payloads: ' +
+                self._reason(s, REVIEW, 'attack_payloads', 'attack-like payloads: ' +
                              ', '.join('%s %d' % kv for kv in sorted(s['attacks'].items())))
             if s['attacks'].get('ssrf_metadata'):
-                self._reason(s, 'suspicious', 'ssrf_metadata', 'cloud metadata / identity endpoint in request (%d)' % s['attacks']['ssrf_metadata'])
+                self._reason(s, REVIEW, 'ssrf_metadata', 'cloud metadata / identity endpoint in request (%d)' % s['attacks']['ssrf_metadata'])
             if len(s['sensitive']) >= 3:
-                self._reason(s, 'suspicious', 'secret_probes', 'probes for secrets / consoles: ' + ', '.join(sorted(s['sensitive'])[:6]))
+                self._reason(s, REVIEW, 'secret_probes', 'probes for secrets / consoles: ' + ', '.join(sorted(s['sensitive'])[:6]))
             for (stem, ext), nums in s['shells'].items():
                 if len(nums) >= 2:
-                    self._reason(s, 'suspicious', 'numbered_shells', 'numbered script names %s<n>.%s: %s' %
+                    self._reason(s, REVIEW, 'numbered_scripts', 'numbered script names %s<n>.%s: %s' %
                                  (stem, ext, ', '.join(str(n) for n in sorted(nums)[:8])))
-            # block-then-bypass
             hot = sorted(w for w, n in s['blocks10'].items() if n >= self.blockth)
             if hot and s['attack_ok']:
                 for ts, kinds, ev in s['attack_ok']:
                     if ts is None:
                         continue
                     if any(w <= ts <= w + dt.timedelta(minutes=40) for w in hot):
-                        self._reason(s, 'critical', 'block_then_bypass',
-                                     'block-then-bypass: %d+ blocks in 10 min, then %s %s returned %s (%s)' %
+                        self._reason(s, HIGH, 'probe_then_allowed',
+                                     'probing then allowed attack-like request: %d+ blocked responses in 10 min, then %s %s '
+                                     'returned %s (%s). Possible bypass, unverified: check the origin and application outcome' %
                                      (self.blockth, ev.method, ev.path[:80], ev.status, '/'.join(kinds)), ev)
                         break
             elif s['attack_ok'] and s['blocks'] >= self.blockth and not any(t for t, _k, _e in s['attack_ok']):
-                self._reason(s, 'suspicious', 'block_then_bypass', 'many blocks and a successful attack-like request (no timestamps)')
+                self._reason(s, REVIEW, 'probe_then_allowed', 'many blocked responses and an allowed attack-like request (no timestamps)')
             if not s['reasons']:
                 continue
-            # generic client libraries only add weight when something else fired
             libs = [u for u in s['uas'] if GENERIC_CLIENT_UA.search(u)]
-            level = 'critical' if any(v[0] == 'critical' for v in s['reasons'].values()) else 'suspicious'
+            level = HIGH if any(v[0] == HIGH for v in s['reasons'].values()) else REVIEW
             out.append({
-                'ip': ip, 'level': level, 'requests': s['reqs'], 'blocked': s['blocks'],
-                'first_seen': s['first'].isoformat() + 'Z' if s['first'] else None,
-                'last_seen': s['last'].isoformat() + 'Z' if s['last'] else None,
-                'reasons': [{'level': v[0], 'check': k, 'detail': v[1]} for k, v in sorted(s['reasons'].items(), key=lambda kv: (kv[1][0] != 'critical', kv[0]))],
+                'ip': ip, 'level': level, 'requests': s['reqs'], 'blocked_responses': s['blocks'],
+                'first_seen': iso(s['first']), 'last_seen': iso(s['last']),
+                'reasons': [{'level': v[0], 'check': k, 'detail': v[1]} for k, v in sorted(s['reasons'].items(), key=lambda kv: (kv[1][0] != HIGH, kv[0]))],
                 'user_agents': [u for u, _n in sorted(s['uas'].items(), key=lambda kv: -kv[1])[:5]],
                 'generic_clients': libs[:3],
                 'samples': s['samples'][:5],
             })
-        out.sort(key=lambda r: (r['level'] != 'critical', -len(r['reasons']), -r['requests']))
+        out.sort(key=lambda r: (r['level'] != HIGH, -len(r['reasons']), -r['requests']))
         return out
 
 
+def iso(t):
+    return t.isoformat() + 'Z' if t else None
+
+
+SECRET_Q = re.compile(r'(?i)((?:token|key|secret|password|passwd|pwd|pass|auth|sig|session|sid|code|otp|pin|card|cvv)[^=&]*=)[^&]+')
+
+
 def sample(ev):
-    q = ev.query
-    if q:
-        # never echo token-like values from query strings
-        q = re.sub(r'(?i)((?:token|key|secret|password|pwd|pass|auth|sig|session|code)[^=&]*=)[^&]{4,}', r'\1<redacted>', q)[:160]
-    return {'time': ev.ts.isoformat() + 'Z' if ev.ts else None, 'method': ev.method, 'path': ev.path[:160],
+    q = SECRET_Q.sub(r'\1<redacted>', ev.query)[:160] if ev.query else ''
+    return {'time': iso(ev.ts), 'method': ev.method, 'path': ev.path[:160],
             'query': q, 'status': ev.status, 'user_agent': (ev.ua or '')[:160], 'file': os.path.basename(ev.src)}
+
+
+def csv_safe(v):
+    s = '' if v is None else str(v)
+    return "'" + s if s.startswith(CSV_DANGEROUS) else s
 
 
 # --- main -------------------------------------------------------------------------------------------------
 def run(argv=None):
-    ap = argparse.ArgumentParser(description='Read-only hunt for AI-agent attack traffic in web and WAF logs (%s).' % ADVISORY)
+    ap = argparse.ArgumentParser(description='Hunt for automated / agentic-tool attack patterns in web and WAF logs (%s). '
+                                             'Reads logs only; writes files only with --out-dir.' % ADVISORY)
     ap.add_argument('paths', nargs='+', help='log files or folders (IIS W3C, NGINX/Apache combined, JSON lines; .gz ok)')
     ap.add_argument('--json', action='store_true', help='print JSON instead of the readable report')
-    ap.add_argument('--out-dir', help='also write report.json and findings.csv here')
-    ap.add_argument('--since', help='ignore lines before this date (YYYY-MM-DD, UTC)')
-    ap.add_argument('--exclude', action='append', default=[], help='IP or CIDR of your own authorised scanners (repeatable)')
+    ap.add_argument('--out-dir', help='write report.json and findings.csv to this folder (created if missing)')
+    ap.add_argument('--since', help='ignore records before this date (YYYY-MM-DD, UTC)')
+    ap.add_argument('--exclude', action='append', default=[], help='IP or CIDR of your own approved scanners / monitors (repeatable)')
+    ap.add_argument('--trusted-proxy', action='append', default=[],
+                    help='IP or CIDR of your own load balancer / CDN; only then is X-Forwarded-For used (repeatable)')
     ap.add_argument('--burst-per-min', type=int, default=120)
     ap.add_argument('--paths-per-10min', type=int, default=200)
     ap.add_argument('--block-threshold', type=int, default=20)
+    ap.add_argument('--max-reject-ratio', type=float, default=0.2,
+                    help='mark the analysis incomplete if more than this share of a file\'s lines cannot be parsed (default 0.2)')
     ap.add_argument('--version', action='version', version='%(prog)s ' + VERSION)
     a = ap.parse_args(argv)
     since = dt.datetime.strptime(a.since, '%Y-%m-%d') if a.since else None
-    nets = []
-    for e in a.exclude:
+
+    def nets(values, flag):
+        out = []
+        for e in values:
+            try:
+                out.append(ipaddress.ip_network(e, strict=False))
+            except ValueError:
+                ap.error('bad %s value: %s' % (flag, e))
+        return out
+    exclude, trusted = nets(a.exclude, '--exclude'), nets(a.trusted_proxy, '--trusted-proxy')
+
+    h = Hunter(a.burst_per_min, a.paths_per_10min, a.block_threshold, since, exclude)
+    skipped, files = [], []
+    for f in iter_files(a.paths, skipped):
+        st = FileStats(f)
+        files.append(st)
         try:
-            nets.append(ipaddress.ip_network(e, strict=False))
-        except ValueError:
-            ap.error('bad --exclude value: %s' % e)
-    h = Hunter(a.burst_per_min, a.paths_per_10min, a.block_threshold, since, nets)
-    errors = []
-    for f in iter_files(a.paths):
-        h.files += 1
-        try:
-            for ev in parse_file(f):
+            for ev in parse_file(f, trusted, st):
                 h.add(ev)
-        except (OSError, EOFError, gzip.BadGzipFile if hasattr(gzip, 'BadGzipFile') else OSError) as ex:
-            errors.append('%s: %s' % (f, ex))
+        except (OSError, EOFError, UnicodeError, zlib.error) as ex:
+            st.error = '%s: %s' % (type(ex).__name__, ex)
     findings = h.finish()
-    if h.lines == 0:
-        code, verdict = 4, 'UNDETERMINED: no log lines could be parsed'
-    elif any(r['level'] == 'critical' for r in findings):
-        code, verdict = 3, 'AGENTIC INDICATORS FOUND: investigate now'
+
+    records = sum(s.records for s in files)
+    parsed = sum(s.parsed for s in files)
+    rejected = sum(s.rejected for s in files)
+    problems = []
+    for s in files:
+        if s.error:
+            problems.append('%s: read error (%s)' % (s.path, s.error))
+        elif s.records and s.rejected / float(s.records) > a.max_reject_ratio:
+            problems.append('%s: %d of %d lines not parsed' % (s.path, s.rejected, s.records))
+        elif s.records == 0:
+            problems.append('%s: no log records' % s.path)
+        if s.parsed and s.no_ts == s.parsed:
+            problems.append('%s: no timestamps parsed; burst, sweep and probe-then-allowed checks could not run' % s.path)
+    for sk in skipped:
+        problems.append('%s: skipped (%s)' % (sk['file'], sk['reason']))
+    complete = parsed > 0 and not problems
+
+    completeness = 'COMPLETE' if complete else 'INCOMPLETE'
+    if parsed == 0 or h.lines == 0:
+        code, verdict = 4, 'NOT ANALYSED: no records were parsed (or all were filtered out by --since / --exclude)'
+    elif any(r['level'] == HIGH for r in findings):
+        code, verdict = 3, 'HIGH-PRIORITY findings: analyst review needed promptly (not by itself proof of AI use, bypass or compromise)'
     elif findings:
-        code, verdict = 2, 'SUSPICIOUS activity found: review'
+        code, verdict = 2, 'REVIEW-level findings: analyst review needed'
+    elif not complete:
+        code, verdict = 5, 'INCOMPLETE: no configured pattern matched, but parts of the input could not be analysed (see coverage)'
     else:
-        code, verdict = 0, 'No AI-agent indicators found in the logs read'
-    report = {'tool': 'AI-Agent-WebLog-Hunt', 'version': VERSION, 'advisory': ADVISORY,
-              'generated': dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0).isoformat() + 'Z',
-              'files_read': h.files, 'lines_parsed': h.lines, 'clients_seen': len(h.ips),
-              'verdict': verdict, 'exit_code': code, 'errors': errors, 'findings': findings}
+        code, verdict = 0, 'No configured pattern matched the parsed records (this does not show the environment is clean)'
+
+    if code in (2, 3) and not complete:
+        verdict += ' [INCOMPLETE ANALYSIS: see coverage; findings may be only part of what the logs contain]'
+    report = {
+        'tool': 'AI-Agent-WebLog-Hunt', 'version': VERSION, 'advisory': ADVISORY,
+        'generated': iso(dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)),
+        'completeness': completeness, 'complete': complete, 'verdict': verdict, 'exit_code': code,
+        'coverage': {
+            'files_discovered': len(files) + len(skipped), 'files_read': sum(1 for s in files if not s.error),
+            'files_with_errors': sum(1 for s in files if s.error), 'files_skipped': len(skipped),
+            'records_total': records, 'records_parsed': parsed, 'records_rejected': rejected,
+            'records_analysed': h.lines,
+            'formats': sorted(set(f for s in files for f in s.formats)),
+            'time_covered_utc': [iso(h.first), iso(h.last)],
+            'records_without_timestamp': sum(s.no_ts for s in files),
+            'records_without_user_agent': sum(s.no_ua for s in files),
+            'per_file': [{'file': s.path, 'records': s.records, 'parsed': s.parsed, 'rejected': s.rejected,
+                          'formats': sorted(s.formats), 'error': s.error} for s in files],
+            'problems': problems,
+        },
+        'clients_seen': len(h.ips),
+        'findings': findings,
+        'notes': ['Findings are leads, not verdicts: confirm with origin, application, identity and endpoint evidence.',
+                  'HTTP 403/406/429 may come from the application rather than a WAF; a 2xx may still be an error page.'],
+    }
     if a.out_dir:
         os.makedirs(a.out_dir, exist_ok=True)
         with open(os.path.join(a.out_dir, 'report.json'), 'w', encoding='utf-8') as fh:
             json.dump(report, fh, indent=2)
         with open(os.path.join(a.out_dir, 'findings.csv'), 'w', encoding='utf-8', newline='') as fh:
             w = csv.writer(fh)
-            w.writerow(['ip', 'level', 'check', 'detail', 'requests', 'blocked', 'first_seen', 'last_seen'])
+            w.writerow(['ip', 'level', 'check', 'detail', 'requests', 'blocked_responses', 'first_seen', 'last_seen'])
             for r in findings:
                 for x in r['reasons']:
-                    w.writerow([r['ip'], x['level'], x['check'], x['detail'], r['requests'], r['blocked'], r['first_seen'], r['last_seen']])
+                    w.writerow([csv_safe(v) for v in (r['ip'], x['level'], x['check'], x['detail'], r['requests'],
+                                                      r['blocked_responses'], r['first_seen'], r['last_seen'])])
     if a.json:
         print(json.dumps(report, indent=2))
     else:
@@ -474,14 +608,20 @@ def run(argv=None):
 
 
 def print_report(r):
+    c = r['coverage']
     print('AI-Agent-WebLog-Hunt %s  (%s)' % (r['version'], r['advisory']))
-    print('Files read: %d   Lines parsed: %d   Clients: %d' % (r['files_read'], r['lines_parsed'], r['clients_seen']))
+    print('Files: %d read, %d with errors, %d skipped   Records: %d parsed of %d (%d rejected)   Clients: %d' % (
+        c['files_read'], c['files_with_errors'], c['files_skipped'], c['records_parsed'], c['records_total'],
+        c['records_rejected'], r['clients_seen']))
+    print('Time covered (UTC): %s .. %s   Formats: %s' % (c['time_covered_utc'][0] or '?', c['time_covered_utc'][1] or '?',
+                                                        ', '.join(c['formats']) or '-'))
+    for p in c['problems'][:20]:
+        print('  coverage problem: %s' % p)
+    print('COMPLETENESS: %s' % r['completeness'] + ('' if r['complete'] else '   <-- review coverage problems above before drawing conclusions'))
     print('Verdict: %s' % r['verdict'])
-    for e in r['errors']:
-        print('  read error: %s' % e)
     for f in r['findings'][:50]:
         print('')
-        print('[%s] %s  requests=%d blocked=%d  %s .. %s' % (f['level'].upper(), f['ip'], f['requests'], f['blocked'],
+        print('[%s] %s  requests=%d blocked=%d  %s .. %s' % (f['level'].upper(), f['ip'], f['requests'], f['blocked_responses'],
                                                               f['first_seen'] or '?', f['last_seen'] or '?'))
         for x in f['reasons']:
             print('   - (%s) %s' % (x['level'], x['detail']))
@@ -489,7 +629,8 @@ def print_report(r):
             print('     e.g. %s %s%s -> %s  UA=%s' % (s['method'], s['path'], ('?' + s['query']) if s['query'] else '', s['status'], s['user_agent']))
     if len(r['findings']) > 50:
         print('\n... %d more clients; use --json or --out-dir for the full list' % (len(r['findings']) - 50))
-    print('\nExit code %d. This script only reads logs; a clean result does not prove that no AI-driven activity took place.' % r['exit_code'])
+    print('\nCompleteness: %s. Exit code %d (severity only; it does not show completeness). Findings are leads for an analyst; they do not by themselves show AI use, a WAF bypass or a '
+          'compromise. No findings means only that no configured pattern matched the parsed records.' % (r['completeness'], r['exit_code']))
 
 
 if __name__ == '__main__':
